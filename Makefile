@@ -1,33 +1,45 @@
-KIPS := ldn_mitm
-NROS := ldnmitm_config
+# Define paths.
+PWD := $(shell pwd)
+MISC_PATH := $(PWD)/misc
+MK_PATH := $(MISC_PATH)/mk
+SCRIPTS_PATH := $(MISC_PATH)/scripts
+SPECS_PATH := $(MISC_PATH)/specs
+NPDM_JSON_PATH := $(MISC_PATH)/npdm-json
 
-SUBFOLDERS := Atmosphere-libs/libstratosphere $(KIPS) $(NROS) overlay
+# To configure exlaunch, edit config.mk.
+include $(PWD)/config.mk
 
-TOPTARGETS := all clean
+# Define common variables.
+NAME := $(shell basename $(PWD))
+OUT := $(PWD)/deploy
+SD_OUT := atmosphere/contents/$(PROGRAM_ID)/exefs
 
-OUTDIR		:=	out
-SD_ROOT     :=  $(OUTDIR)/sd
-NRO_DIR     :=  $(SD_ROOT)/switch/ldnmitm_config
-TITLE_DIR   :=  $(SD_ROOT)/atmosphere/contents/4200000000000010
-OVERLAY_DIR :=  $(SD_ROOT)/switch/.overlays
 
-$(TOPTARGETS): PACK
+# Set load kind specific variables.
+ifeq ($(LOAD_KIND), Module)
+    LOAD_KIND_ENUM := 2
+    BINARY_NAME := subsdk9 # TODO: support subsdkX?
+    SPECS_NAME := module.specs
+    MK_NAME := module.mk
+else ifeq ($(LOAD_KIND), AsRtld)
+    LOAD_KIND_ENUM := 1
+    BINARY_NAME := rtld
+    SPECS_NAME := as_rtld.specs
+    MK_NAME := as_rtld.mk
+else
+    $(error LOAD_KIND is invalid, please check config.mk)
+endif
 
-$(SUBFOLDERS):
-	$(MAKE) -C $@ $(MAKECMDGOALS)
+.PHONY: clean all
 
-$(KIPS): Atmosphere-libs/libstratosphere
+# Built internal C flags variable.
+EXL_CFLAGS   := $(C_FLAGS) -DEXL_LOAD_KIND=$(LOAD_KIND) -DEXL_LOAD_KIND_ENUM=$(LOAD_KIND_ENUM) -DEXL_PROGRAM_ID=0x$(PROGRAM_ID)
+EXL_CXXFLAGS := $(CXX_FLAGS)
 
-#---------------------------------------------------------------------------------
-PACK: $(SUBFOLDERS)
-	@ mkdir -p $(NRO_DIR)
-	@ mkdir -p $(TITLE_DIR)/flags
-	@ mkdir -p $(OVERLAY_DIR)
-	@ cp ldnmitm_config/ldnmitm_config.nro $(NRO_DIR)/ldnmitm_config.nro
-	@ cp ldn_mitm/ldn_mitm.nsp $(TITLE_DIR)/exefs.nsp
-	@ cp overlay/overlay.ovl $(OVERLAY_DIR)/ldnmitm_config.ovl
-	@ cp ldn_mitm/res/toolbox.json $(TITLE_DIR)/toolbox.json
-	@ touch $(TITLE_DIR)/flags/boot2.flag
-#---------------------------------------------------------------------------------
+# Export all of our variables to sub-makes and sub-processes.
+export
 
-.PHONY: $(TOPTARGETS) $(SUBFOLDERS)
+include $(MK_PATH)/$(MK_NAME)
+include $(MK_PATH)/common.mk
+include $(MK_PATH)/deploy.mk
+include $(MK_PATH)/npdm.mk
