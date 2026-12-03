@@ -8,14 +8,18 @@ namespace rl {
         constexpr const char Path[] = "sdmc:/config/rise_link/config.ini";
         constexpr const char Default[] =
             "# rise-link: Monster Hunter Rise local play with the Android port (mhrise-recomp), through hub servers\n"
-            "# mode = hub (hub servers) or lan (ldn_mitm's LAN play)\n"
+            "# mode = hub (crossplay through the hub servers) or lan (ldn_mitm's LAN play). Only the games below use the hub;\n"
+            "# every other game always gets ldn_mitm's LAN play. The overlay's Crossplay switch changes this line; it counts\n"
+            "# from the next time the game starts.\n"
             "mode = hub\n"
             "# hub servers, comma separated, host or host:port (39510 when left out)\n"
             "servers = meoli.viewdns.net\n"
             "# matchmaking key: the same on every player's console or phone (empty: the public room)\n"
             "key =\n"
-            "# 1: carry the game's packets through the hub (needed for hub play)\n"
-            "sockets = 1\n";
+            "# 1: carry the game's packets through the hub (needed to play; 0 only lists and joins rooms)\n"
+            "sockets = 1\n"
+            "# the games that use the hub (program IDs, comma separated)\n"
+            "games = 0100B04011742000\n";
 
         constinit Config g_config;
         constinit ams::os::SdkMutex g_lock;
@@ -78,7 +82,17 @@ namespace rl {
                     auto is = [&](const char *k) { return kl == std::strlen(k) && std::memcmp(ks, k, kl) == 0; };
                     auto val = [&](const char *v) { return vl == std::strlen(v) && std::memcmp(vs, v, vl) == 0; };
                     if (is("mode")) c.hub = !val("lan");
-                    else if (is("sockets")) c.sockets = !val("0");
+                    else if (is("sockets")) c.sockets = val("1");
+                    else if (is("games")) {
+                        c.game_count = 0;
+                        for (char *p = vs; p < ve && c.game_count < 8;) {
+                            char *end_num = nullptr;
+                            const u64 id = std::strtoull(p, &end_num, 16);
+                            if (end_num == p) { p++; continue; }
+                            if (id) c.games[c.game_count++] = id;
+                            p = end_num;
+                        }
+                    }
                     else if (is("key")) {
                         const size_t n = std::min(vl, sizeof(c.key) - 1);
                         std::memcpy(c.key, vs, n);
@@ -99,6 +113,7 @@ namespace rl {
             }
             line = next;
         }
+        if (c.game_count == 0) c.games[c.game_count++] = 0x0100B04011742000ull;  /* (MH Rise) */
         if (!servers_set) AddServer(c, "meoli.viewdns.net", "meoli.viewdns.net" + std::strlen("meoli.viewdns.net"));
         {
             std::scoped_lock lk(g_lock);
@@ -111,5 +126,16 @@ namespace rl {
 
     const Config &GetConfig() {
         return g_config;
+    }
+
+    bool IsGame(u64 program_id) {
+        const Config &c = g_config;
+        for (int i = 0; i < c.game_count; i++)
+            if (c.games[i] == program_id) return true;
+        return false;
+    }
+
+    bool Crossplay(u64 program_id) {
+        return g_config.hub && IsGame(program_id);
     }
 }

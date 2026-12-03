@@ -97,12 +97,92 @@ namespace ams::mitm::bsd {
 
     }
 
+    namespace {
+        /* Lessons from ryu_ldn_nx (a sysmodule of the same kind that boots and plays fine on the same consoles):
+           - a game opens a first bsd:u session it never registers (no RegisterClient) and never uses; taking that one
+             made consoles unstable, so each game process's first session is left alone;
+           - closing a session to bsd:u that was never registered freezes the system, so a session of ours that ends
+             unregistered keeps its session to bsd:u open (it goes with the game process). */
+        struct ProcessCount {
+            u64 process = 0;
+            u32 sessions = 0;
+        };
+        constinit ProcessCount g_process_sessions[8];
+        constinit os::SdkMutex g_count_lock;
+        constinit std::shared_ptr<::Service> *g_kept[16] = {};
+        constinit size_t g_kept_count = 0;
+
+        /* sf::CopyHandle has changed between Atmosphère versions: the handle is GetOsHandle() and must be Detach()ed
+           (it would be closed with the message) in newer ones, GetValue() and not owned in older ones */
+        template<typename H> auto HandleOf(H &h, int) -> decltype(h.GetOsHandle()) { return h.GetOsHandle(); }
+        template<typename H> auto HandleOf(H &h, long) -> decltype(h.GetValue()) { return h.GetValue(); }
+        template<typename H> auto DetachHandle(H &h, int) -> decltype(h.Detach(), void()) { h.Detach(); }
+        template<typename H> void DetachHandle(H &, long) {}
+
+        /* This process's bsd:u sessions so far, the new one counted */
+        u32 CountSession(u64 process) {
+            std::scoped_lock lk(g_count_lock);
+            ProcessCount *free_slot = nullptr;
+            for (auto &p : g_process_sessions) {
+                if (p.process == process && p.sessions) return ++p.sessions;
+                if (!free_slot && !p.sessions) free_slot = &p;
+            }
+            if (!free_slot) free_slot = &g_process_sessions[process % 8];
+            *free_slot = ProcessCount{process, 1};
+            return 1;
+        }
+    }
+
     bool BsdMitmService::ShouldMitm(const sm::MitmProcessInfo &client_info) {
-        const bool games = ncm::IsApplicationId(client_info.program_id);
-        const bool take = games && rl::GetConfig().hub && rl::GetConfig().sockets;
-        if (games) RL_LOG("sockets of %016llx: %s", static_cast<unsigned long long>(client_info.program_id.value),
-                          take ? "through rise-link (hub play)" : "left alone (mode lan, or sockets = 0)");
-        return take;
+        /* (system processes ask at boot: no SD card, no log, no lock, for them) */
+        if (!ncm::IsApplicationId(client_info.program_id)) return false;
+        rl::LoadConfig();  /* (the overlay may have switched crossplay since: a game's start is when it counts) */
+        const u64 id = client_info.program_id.value;
+        if (!rl::IsGame(id)) return false;
+        const rl::Config &c = rl::GetConfig();
+        if (!c.hub || !c.sockets) {
+            RL_LOG("sockets of %016llx: left alone (%s)", static_cast<unsigned long long>(id), c.hub ? "sockets = 0" : "crossplay off: mode = lan");
+            return false;
+        }
+        const u32 n = CountSession(client_info.process_id.value);
+        if (n == 1) {
+            RL_LOG("sockets of %016llx: its first bsd:u session left alone (never used)", static_cast<unsigned long long>(id));
+            return false;
+        }
+        RL_LOG("sockets of %016llx: session %u through rise-link (crossplay)", static_cast<unsigned long long>(id), n);
+        return true;
+    }
+
+    BsdMitmService::~BsdMitmService() {
+        if (!m_registered && m_forward_service) {
+            std::scoped_lock lk(g_count_lock);
+            if (g_kept_count < sizeof(g_kept) / sizeof(g_kept[0])) {
+                g_kept[g_kept_count++] = new std::shared_ptr<::Service>(std::move(m_forward_service));
+                RL_LOG("a bsd:u session that never registered: its session to bsd:u kept open (%zu kept)", g_kept_count);
+            }
+        }
+    }
+
+    /* Cmd 0, passed on as it is (ryu_ldn_nx's way), only to know the session is registered */
+    Result BsdMitmService::RegisterClient(sf::Out<u64> out_result, const LibraryConfigData &config, const sf::ClientProcessId &client_pid, u64 tmem_size, sf::CopyHandle &&transfer_memory) {
+        AMS_UNUSED(client_pid);
+        const struct {
+            LibraryConfigData config;
+            u64 pid_placeholder;
+            u64 tmem_size;
+        } in = { config, 0, tmem_size };
+        u64 out = 0;
+        const Handle tmem = static_cast<Handle>(HandleOf(transfer_memory, 0));
+        const Result rc = serviceMitmDispatchInOut(m_forward_service.get(), 0, in, out,
+            .in_send_pid = true,
+            .in_num_handles = 1,
+            .in_handles = { tmem },
+            .override_pid = m_client_info.process_id.value,
+        );
+        DetachHandle(transfer_memory, 0);  /* (the game's handle: passed on, not ours to close) */
+        if (R_SUCCEEDED(rc)) m_registered = true;
+        out_result.SetValue(out);
+        return rc;
     }
 
     /* The socket's local port, binding it to any address first if the game never did (a sendto would have) */

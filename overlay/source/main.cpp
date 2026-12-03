@@ -1,6 +1,10 @@
 #define TESLA_INIT_IMPL // If you have more than one file using the tesla header, only define this in the main one
 #include <tesla.hpp>    // The Tesla Header
 #include "ldn.h"
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <sys/stat.h>
 
 enum class State {
     Uninit,
@@ -35,6 +39,74 @@ public:
     }
 };
 
+/* rise-link's switch: MH Rise's local play through the hub servers (crossplay) or ldn_mitm's LAN play. It is the
+   "mode" line of sdmc:/config/rise_link/config.ini, read by the sysmodule each time the game starts. */
+namespace crossplay {
+    constexpr const char *Path = "sdmc:/config/rise_link/config.ini";
+
+    bool Read() {
+        FILE *f = fopen(Path, "r");
+        if (!f) return true;  /* (no file yet: the sysmodule's default, hub) */
+        char line[256];
+        bool hub = true;
+        while (fgets(line, sizeof(line), f)) {
+            const char *p = line;
+            while (*p == ' ' || *p == '\t') p++;
+            if (strncmp(p, "mode", 4) != 0) continue;
+            p += 4;
+            while (*p == ' ' || *p == '\t' || *p == '=') p++;
+            hub = strncmp(p, "lan", 3) != 0;
+        }
+        fclose(f);
+        return hub;
+    }
+
+    bool Write(bool hub) {
+        std::string text, out;
+        if (FILE *f = fopen(Path, "r")) {
+            char buf[512];
+            size_t n;
+            while ((n = fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, n);
+            fclose(f);
+        }
+        bool done = false;
+        size_t pos = 0;
+        while (pos < text.size()) {
+            size_t end = text.find('\n', pos);
+            if (end == std::string::npos) end = text.size();
+            std::string line = text.substr(pos, end - pos);
+            size_t i = line.find_first_not_of(" \t");
+            if (i != std::string::npos && line.compare(i, 4, "mode") == 0) {
+                line = hub ? "mode = hub" : "mode = lan";
+                done = true;
+            }
+            out += line;
+            if (end < text.size()) out += '\n';
+            pos = end + 1;
+        }
+        if (!done) {
+            if (!out.empty() && out.back() != '\n') out += '\n';
+            out += hub ? "mode = hub\n" : "mode = lan\n";
+        }
+        mkdir("sdmc:/config", 0777);
+        mkdir("sdmc:/config/rise_link", 0777);
+        FILE *f = fopen(Path, "w");
+        if (!f) return false;
+        const bool ok = fwrite(out.data(), 1, out.size(), f) == out.size();
+        fclose(f);
+        return ok;
+    }
+}
+
+class CrossplayToggleListItem : public tsl::elm::ToggleListItem {
+public:
+    CrossplayToggleListItem() : ToggleListItem("Crossplay (MH Rise)", crossplay::Read(), "Hub", "LAN") {
+        this->setStateChangedListener([this](bool on) {
+            if (!crossplay::Write(on)) this->setState(!on);
+        });
+    }
+};
+
 class LoggingToggleListItem : public tsl::elm::ToggleListItem {
 public:
     LoggingToggleListItem() : ToggleListItem("Logging", false) {
@@ -62,7 +134,7 @@ public:
     MainGui() { }
 
     virtual tsl::elm::Element* createUI() override {
-        auto frame = new tsl::elm::OverlayFrame("ldn_mitm", g_version);
+        auto frame = new tsl::elm::OverlayFrame("rise-link", g_version);
 
         auto list = new tsl::elm::List();
 
@@ -71,6 +143,12 @@ public:
         } else if (g_state == State::Uninit) {
             list->addItem(new tsl::elm::ListItem("wrong state"));
         } else {
+            list->addItem(new tsl::elm::CategoryHeader("rise-link"));
+            list->addItem(new CrossplayToggleListItem());
+            list->addItem(new tsl::elm::ListItem("Hub: Rise plays with the recomp and PC"));
+            list->addItem(new tsl::elm::ListItem("LAN: Rise as with plain ldn_mitm"));
+            list->addItem(new tsl::elm::ListItem("Counts from Rise's next start"));
+            list->addItem(new tsl::elm::CategoryHeader("ldn_mitm (every game)"));
             list->addItem(new EnabledToggleListItem());
             list->addItem(new LoggingToggleListItem());
         }

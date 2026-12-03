@@ -22,7 +22,9 @@ namespace ams::mitm::ldn {
         }
 
         rl::LoadConfig();
-        this->hub = rl::GetConfig().hub;
+        this->hub = rl::Crossplay(this->program_id);
+        RL_LOG("local play for %016llx: %s", static_cast<unsigned long long>(this->program_id),
+               this->hub ? "through the hub (crossplay)" : "ldn_mitm's LAN play");
         if (this->hub) {
             R_TRY(HubDiscovery::Get().initialize([this](){
                 this->onEventFired();

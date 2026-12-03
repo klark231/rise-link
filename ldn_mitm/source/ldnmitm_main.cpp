@@ -62,8 +62,11 @@ namespace ams {
 
             .sb_efficiency = 4,
 
-            .num_bsd_sessions = 6,  /* (rise-link: the hub's connections, the loopback deliveries and searches at once) */
-            .bsd_service_type = BsdServiceType_User,
+            /* As ryu_ldn_nx (boots and plays on the same consoles): bsd:s, not bsd:u. bsd:u is the service the games'
+               sockets go through, and these sessions of ours took from what the system has for it at boot; bsd:s has
+               its own. 14 at once (each blocking call of ours, link and searches, holds one; with 3 the 4th failed). */
+            .num_bsd_sessions = 14,
+            .bsd_service_type = BsdServiceType_System,
         };
 
         alignas(os::MemoryPageSize) constinit u8 g_socket_tmem_buffer[GetLibnxBsdTransferMemorySize(std::addressof(LibnxSocketInitConfig))];
@@ -92,14 +95,14 @@ namespace ams {
         const s32 ThreadPriority = 6;
         /* rise-link also stands between games and their sockets (bsd_mitm): a game thread waiting in a socket call
            holds one of these until the call returns, so there are enough for a game's waits at once plus local play */
-        const size_t TotalThreads = 10;
+        const size_t TotalThreads = 6;
         const size_t NumExtraThreads = TotalThreads - 1;
         const size_t ThreadStackSize = 0x8000;  /* (rise-link: searches and joins run on these) */
 
         alignas(os::MemoryPageSize) u8 g_thread_stack[ThreadStackSize];
         os::ThreadType g_thread;
 
-        alignas(0x40) constinit u8 g_heap_memory[512_KB];  /* (rise-link: frames, search results, socket copies) */
+        alignas(0x40) constinit u8 g_heap_memory[384_KB];  /* (rise-link: frames, search results, socket copies) */
         constinit lmem::HeapHandle g_heap_handle;
         constinit bool g_heap_initialized;
         constinit os::SdkMutex g_heap_init_mutex;
@@ -141,7 +144,7 @@ namespace ams {
                 static constexpr bool   CanManageMitmServers  = true;
             };
 
-            constexpr size_t MaxSessions = 48;  /* (ldn:u, and the games' bsd:u sessions with their clones) */
+            constexpr size_t MaxSessions = 32;  /* (ldn:u, and the games' bsd:u sessions with their clones) */
 
             class ServerManager final : public sf::hipc::ServerManager<2, LdnMitmManagerOptions, MaxSessions> {
                         private:
@@ -220,12 +223,19 @@ namespace ams {
 
             /* Mount the SD card. */
             R_ABORT_UNLESS(fs::MountSdCard("sdmc"));
+            /* rise-link's log from here on: a start-up that stops shows where in log.txt (before, the log only began in
+               Main, so a stop before it left nothing) */
+            rl::LogInit();
+            RL_LOG("start-up: SD card mounted");
 
             /* Initialize other services. */
 
             R_ABORT_UNLESS(nifmInitialize(NifmServiceType_Admin));
+            RL_LOG("start-up: nifm");
             R_ABORT_UNLESS(bsdInitialize(&LibnxBsdInitConfig, LibnxSocketInitConfig.num_bsd_sessions, LibnxSocketInitConfig.bsd_service_type));
+            RL_LOG("start-up: bsd");
             R_ABORT_UNLESS(socketInitialize(&LibnxSocketInitConfig));
+            RL_LOG("start-up: sockets");
         }
 
         void FinalizeSystemModule() { /* ... */ }
@@ -245,18 +255,22 @@ namespace ams {
     void Main() {
         R_ABORT_UNLESS(log::Initialize());
         LogFormat("main");
+        rl::LoadConfig();
 
+        /* Both services registered before the threads that serve them start (ryu_ldn_nx's order, which boots fine):
+           every process that opens bsd:u while the system boots is asked about here at once, and turned away at once
+           (BsdMitmService::ShouldMitm takes only the games in config.ini, and never their first session). */
         constexpr sm::ServiceName MitmServiceName = sm::ServiceName::Encode("ldn:u");
-        //sf::hipc::ServerManager<2, LdnMitmManagerOptions, 3> server_manager;
         R_ABORT_UNLESS((mitm::g_server_manager.RegisterMitmServer<mitm::ldn::LdnMitMService>(0, MitmServiceName)));
         LogFormat("registered");
-        /* rise-link: the log and settings, then the games' sockets (only ever taken in hub mode: see bsd_mitm.hpp) */
-        rl::LogInit();
-        RL_LOG("rise-link %s started", GITDESCVER);
-        rl::LoadConfig();
+        RL_LOG("rise-link %s: local play service taken (ldn:u)", GITDESCVER);
+
         constexpr sm::ServiceName BsdServiceName = sm::ServiceName::Encode("bsd:u");
-        R_ABORT_UNLESS((mitm::g_server_manager.RegisterMitmServer<mitm::bsd::BsdMitmService>(1, BsdServiceName)));
-        RL_LOG("sockets mitm registered (bsd:u)");
+        if (const Result rc = mitm::g_server_manager.RegisterMitmServer<mitm::bsd::BsdMitmService>(1, BsdServiceName); R_SUCCEEDED(rc)) {
+            RL_LOG("sockets service taken (bsd:u): only the crossplay games' sockets go through rise-link");
+        } else {
+            RL_LOG("sockets service not taken (result %08x): crossplay can list and join rooms but not carry game data", rc.GetValue());
+        }
 
         R_ABORT_UNLESS(os::CreateThread(
             &mitm::g_thread,
@@ -268,6 +282,7 @@ namespace ams {
 
         os::SetThreadNamePointer(&mitm::g_thread, "ldn_mitm::MainThread");
         os::StartThread(&mitm::g_thread);
+        RL_LOG("start-up done: serving");
 
         os::WaitThread(&mitm::g_thread);
     }
