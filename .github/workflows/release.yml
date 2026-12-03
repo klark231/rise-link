@@ -49,7 +49,7 @@ jobs:
           apt-get update -qq && apt-get install -y -qq zip > /dev/null || true
           cd out/sd && zip -r "../../rise-link-${GITHUB_REF_NAME}.zip" atmosphere switch
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           files: rise-link-${{ github.ref_name }}.zip
           name: rise-link ${{ github.ref_name }}
