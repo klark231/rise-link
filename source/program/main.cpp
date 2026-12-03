@@ -115,6 +115,49 @@ void Format(char *out, size_t size, const char *fmt, va_list ap) {
     out[n] = 0;
 }
 
+// nn::fs aborts the game on any failed call unless told otherwise, and without the patched main.npdm the game may not
+// open the SD card: MountSdCardForDebug then closed Rise at start ("The software was closed because an error occurred",
+// 2026-12-03). Every fs call of ours runs with that turned off for its thread, and is skipped if it can't be.
+struct NoAutoAbort {
+    using CtorFn = void (*)(void *);
+    using SetFn = void (*)(bool);
+    using IsFn = bool (*)();
+    static inline CtorFn ctor = nullptr, dtor = nullptr;
+    static inline SetFn set = nullptr;
+    static inline IsFn is = nullptr;
+    static inline bool resolved = false;
+    alignas(16) unsigned char obj[64]{};
+    bool scoped = false, restore = false, ok = false;
+
+    static void Resolve() {
+        if (resolved) return;
+        resolved = true;
+        ctor = reinterpret_cast<CtorFn>(Find("_ZN2nn2fs23ScopedAutoAbortDisablerC1Ev"));
+        dtor = reinterpret_cast<CtorFn>(Find("_ZN2nn2fs23ScopedAutoAbortDisablerD1Ev"));
+        set = reinterpret_cast<SetFn>(Find("_ZN2nn2fs19SetEnabledAutoAbortEb"));
+        is = reinterpret_cast<IsFn>(Find("_ZN2nn2fs18IsEnabledAutoAbortEv"));
+    }
+    static bool Available() {
+        Resolve();
+        return (ctor && dtor) || set;
+    }
+    NoAutoAbort() {
+        Resolve();
+        if (ctor && dtor) {
+            ctor(obj);
+            scoped = ok = true;
+        } else if (set) {
+            restore = is ? is() : true;
+            set(false);
+            ok = true;
+        }
+    }
+    ~NoAutoAbort() {
+        if (scoped) dtor(obj);
+        else if (ok && restore) set(true);
+    }
+};
+
 void Log(const char *fmt, ...) {
     char line[512];
     const u64 ms = (svcGetSystemTick() - g_start_tick) / 19200;  // (the system tick is 19.2 MHz)
@@ -145,6 +188,7 @@ void Log(const char *fmt, ...) {
     while (g_log_lock.test_and_set(std::memory_order_acquire)) {
     }
     if (g_fs.ready && g_fs.offset < kLogMax) {
+        NoAutoAbort no_abort;
         FileHandle f{};
         if (g_fs.open_file(&f, kLogPath, 2 | 4) == 0) {  // (Write | Append)
             const WriteOption flush{1};
@@ -166,6 +210,11 @@ void OpenLog() {
         Log("rise-link: no SD card functions in this game (mount %p): logging to the debug output only", g_fs.mount);
         return;
     }
+    if (!NoAutoAbort::Available()) {
+        Log("rise-link: this game can't turn off nn::fs's abort on errors: no SD log (debug output only)");
+        return;
+    }
+    NoAutoAbort no_abort;
     if (const u32 r = g_fs.mount("rl_sd"); r != 0) {
         Log("rise-link: the SD card can't be opened from the game (result %x): put the patched main.npdm in "
             "atmosphere/contents/0100B04011742000/exefs (tools/patch_npdm.py)", r);
